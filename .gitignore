@@ -5,6 +5,8 @@ __pycache__/
 
 # Data and Format (not required)
 data/
+labeled/
+unlabeled/
 *.onnx
 # C extensions
 *.so
