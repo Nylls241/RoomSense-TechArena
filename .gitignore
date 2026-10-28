@@ -7,6 +7,7 @@ __pycache__/
 data/
 labeled/
 unlabeled/
+model.onnx.data
 *.onnx
 # C extensions
 *.so
