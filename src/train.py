@@ -1,70 +1,34 @@
 
 """Train a RoomSense headcount classifier and return the trained model."""
 
-import csv
 import random
 from pathlib import Path
 
-import blosc2
-import numpy as np
 import torch
 from torch import nn
 
+from dataset import RoomSenseDataset
 from models import ExampleModel
 
-def load_sample(folder, identifier):
-    """Load CSI and ATI data for one sample."""
-    csi = blosc2.load_array(str(folder / f"CSI_{identifier}.b2"))
-    ati = blosc2.load_array(str(folder / f"ATI_{identifier}.b2"))
-    return csi, ati
-
-def prepare(csi, ati):
-    """Convert a sample into the model's input tensors."""
-    frames = csi[:600].view(np.float32).reshape(600, 1, 3, 1024, 2).copy()
-    intervals = ati[:600].copy()
-    intervals[-1] = 0
-
-    return torch.from_numpy(frames), torch.from_numpy(intervals)
-
-def load_dataset(data_dir):
-    """Load sample metadata and keep samples with both data files."""
-    with (data_dir / "samples.csv").open(newline="") as file:
-        rows = list(csv.DictReader(file))
-
-    rows = [
-        row for row in rows
-        if (data_dir / f"CSI_{row['identifier']}.b2").exists()
-        and (data_dir / f"ATI_{row['identifier']}.b2").exists()
-    ]
-
-    if not rows:
-        raise FileNotFoundError(
-            f"No complete samples found in {data_dir}"
-        )
-
-    print(f"Loaded {len(rows)} samples.")
-    return rows
-
 @torch.no_grad()
-def evaluate(model, data_dir, rows):
+def evaluate(model, dataset, indices):
     """Evaluate accuracy and mean absolute error."""
     model.eval()
     correct = 0
     total_error = 0
 
-    for row in rows:
-        frames, intervals = prepare(
-            *load_sample(data_dir, row["identifier"])
-        )
+    for index in indices:
+        frames, intervals, target = dataset[index]
 
         prediction = model(frames, intervals).argmax().item()
-        target = int(row["headcount"])
+        target = target.item()
 
         correct += int(prediction == target)
         total_error += abs(prediction - target)
 
-    count = len(rows)
+    count = len(indices)
     return correct / count, total_error / count
+
 
 def train_model(
     data_dir,
@@ -78,25 +42,27 @@ def train_model(
     torch.manual_seed(seed)
 
     data_dir = Path(data_dir)
-    rows = load_dataset(data_dir)
+    dataset = RoomSenseDataset(data_dir / "samples.csv", data_dir)
+    print(f"Loaded {len(dataset)} samples.")
 
     # Split the samples into training and validation sets.
-    random.shuffle(rows)
+    indices = list(range(len(dataset)))
+    random.shuffle(indices)
 
-    if len(rows) > 1:
-        val_count = max(1, int(len(rows) * val_ratio))
-        val_rows = rows[:val_count]
-        train_rows = rows[val_count:]
+    if len(indices) > 1:
+        val_count = max(1, int(len(indices) * val_ratio))
+        val_indices = indices[:val_count]
+        train_indices = indices[val_count:]
     else:
-        train_rows = rows
-        val_rows = []
+        train_indices = indices
+        val_indices = []
 
-    if not train_rows:
+    if not train_indices:
         raise ValueError("No training samples available.")
 
     print(
-        f"Training samples: {len(train_rows)} | "
-        f"Validation samples: {len(val_rows)}"
+        f"Training samples: {len(train_indices)} | "
+        f"Validation samples: {len(val_indices)}"
     )
 
     model = ExampleModel()
@@ -107,19 +73,16 @@ def train_model(
 
     for epoch in range(1, epochs + 1):
         model.train()
-        random.shuffle(train_rows)
+        random.shuffle(train_indices)
         total_loss = 0.0
 
-        for row in train_rows:
-            frames, intervals = prepare(
-                *load_sample(data_dir, row["identifier"])
-            )
-            target = torch.tensor([int(row["headcount"])])
+        for index in train_indices:
+            frames, intervals, target = dataset[index]
 
             optimizer.zero_grad()
 
             logits = model(frames, intervals)
-            loss = criterion(logits.unsqueeze(0), target)
+            loss = criterion(logits.unsqueeze(0), target.unsqueeze(0))
 
             loss.backward()
             optimizer.step()
@@ -128,11 +91,11 @@ def train_model(
 
         message = (
             f"Epoch {epoch}/{epochs} - "
-            f"loss: {total_loss / len(train_rows):.4f}"
+            f"loss: {total_loss / len(train_indices):.4f}"
         )
 
-        if val_rows:
-            accuracy, mae = evaluate(model, data_dir, val_rows)
+        if val_indices:
+            accuracy, mae = evaluate(model, dataset, val_indices)
             message += (
                 f" - validation accuracy: {accuracy:.3f}"
                 f" - validation MAE: {mae:.3f}"
