@@ -29,3 +29,8 @@ class ExampleModel(nn.Module):
         components = frames.abs().mean(dim=(1, 2, 3)).mean(dim=0)
         interval = intervals.mean().reshape(1)
         return self.classifier(torch.cat((components, interval)))
+
+""" Comprendre précisément la baseline actuelle.
+Identifier ses limites.
+Concevoir une architecture de modèle adaptée aux données CSI/ATI.
+Implémenter et tester les améliorations."""
