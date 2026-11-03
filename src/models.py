@@ -5,6 +5,7 @@ from torch import nn
 
 NUM_CLASSES = 5  # headcount 0..4
 
+# Example provides by Huawei 
 
 class ExampleModel(nn.Module):
     """Simple neural network for headcount classification."""
@@ -29,12 +30,7 @@ class ExampleModel(nn.Module):
         interval = intervals.mean().reshape(1)
         return self.classifier(torch.cat((components, interval)))
 
-""" Comprendre précisément la baseline actuelle.
-Identifier ses limites.
-Concevoir une architecture de modèle adaptée aux données CSI/ATI.
-Implémenter et tester les améliorations."""
-
-# Statistical Extraction
+# Statistical extraction approch 
 
 class Model_V2(nn.Module):
     def __init__(self):
