@@ -29,6 +29,11 @@ class ExampleModel(nn.Module):
         interval = intervals.mean().reshape(1)
         return self.classifier(torch.cat((components, interval)))
 
+""" Comprendre précisément la baseline actuelle.
+Identifier ses limites.
+Concevoir une architecture de modèle adaptée aux données CSI/ATI.
+Implémenter et tester les améliorations."""
+
 # Statistical Extraction
 
 class Model_V2(nn.Module):

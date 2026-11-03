@@ -1,3 +1,4 @@
+# Model export in ONNX format
 """Train a RoomSense model and export it to ONNX."""
 
 import argparse
