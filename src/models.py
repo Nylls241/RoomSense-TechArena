@@ -144,7 +144,7 @@ class RichStatisticalFeatures(nn.Module):
 
 
 # ------------------------------------------------------------
-# 2.2 Linear statistical classifiers
+# 2.2 Linear statistical classifiers.
 # ------------------------------------------------------------
 
 class StatisticalLinearModel(nn.Module):
