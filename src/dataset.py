@@ -50,10 +50,10 @@ class RoomSenseDataset(Dataset):
         frames, intervals = self.cleaner(frames, intervals)
 
         # Conversion en Tenseurs PyTorch
-        frames_tensor = torch.from_numpy(frames)       # (600, 1, 3, 1024, 2)
-        intervals_tensor = torch.from_numpy(intervals) # (600,)
+        frames_tensor = torch.from_numpy(frames)       
+        intervals_tensor = torch.from_numpy(intervals)
 
-        # 4. Transformations & Réorganisation des canaux pour le CNN
+        #  Transformations & Réorganisation des canaux pour le CNN
         if self.transform is not None:
             res = self.transform(frames_tensor, intervals_tensor)
             if isinstance(res, tuple) and len(res) >= 2:
@@ -61,18 +61,14 @@ class RoomSenseDataset(Dataset):
             else:
                 x_tensor = res
         else:
-            # Sans transform: permute (Tx=1 retiré, Rx=3, Real/Imag=2) -> 6 canaux (6, 600, 1024)
-            # Shape finale: (Channels=6, Frames=600, Subcarriers=1024)
             x_tensor = frames_tensor.squeeze(1).permute(1, 3, 0, 2).reshape(6, 600, 1024)
 
-        # Si x_tensor est sous forme (2, 600, 3, 1024), on fusionne les dimensions pour obtenir (6, 600, 1024)
         if self.format_for_cnn and x_tensor.ndim == 4:
             c1, t, c2, s = x_tensor.shape
             x_tensor = x_tensor.view(c1 * c2, t, s)
 
         target_tensor = torch.tensor(target, dtype=torch.long)
 
-        # Toujours retourner un tuple de 3 éléments
         return x_tensor, intervals_tensor, target_tensor
 
 
@@ -127,7 +123,7 @@ def get_dataloaders(
         batch_size=batch_size,
         shuffle=True,
         num_workers=num_workers,
-        generator=generator,
+        generator=generator
     )
     val_loader = (
         DataLoader(

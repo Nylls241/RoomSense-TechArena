@@ -14,24 +14,24 @@ class RoomSenseCNN(nn.Module):
     def __init__(self, in_channels: int = 6, num_classes: int = 5):
         super().__init__()
 
-        # Bloc 1: Réduction initiale d'échelle spatio-temporelle
+        # Réduction initiale d'échelle spatio-temporelle
         self.conv1 = nn.Conv2d(in_channels, 16, kernel_size=(3, 5), stride=(2, 2), padding=(1, 2))
         self.bn1 = nn.BatchNorm2d(16)
         self.pool1 = nn.MaxPool2d(kernel_size=(2, 2))
 
-        # Bloc 2: Extraction des variations fréquences/temps
+        # Extraction des variations fréquences/temps
         self.conv2 = nn.Conv2d(16, 32, kernel_size=(3, 3), stride=(2, 2), padding=(1, 1))
         self.bn2 = nn.BatchNorm2d(32)
         self.pool2 = nn.MaxPool2d(kernel_size=(2, 2))
 
-        # Bloc 3: Extraction de caractéristiques de haut niveau
+        # Extraction de caractéristiques de haut niveau
         self.conv3 = nn.Conv2d(32, 64, kernel_size=(3, 3), stride=(2, 2), padding=(1, 1))
         self.bn3 = nn.BatchNorm2d(64)
 
         # Global Pooling pour garantir l'invariance aux variations de longueur
         self.global_pool = nn.AdaptiveAvgPool2d((1, 1))
 
-        # Tête de classification (classes 0, 1, 2, 3, 4 personnes)
+        # Tête de classification
         self.fc = nn.Sequential(
             nn.Linear(64, 32),
             nn.ReLU(),
