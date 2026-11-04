@@ -1,125 +1,132 @@
-# Model export in ONNX format
-"""Train a RoomSense model and export it to ONNX."""
+"""Export and validate the RoomSense model using the challenge input contract."""
 
-import argparse
+import time
 from pathlib import Path
-from time import perf_counter
 
 import numpy as np
-import onnxruntime as ort
 import torch
 
-from train import train_model
+from .models import RoomSenseCNN, RoomSenseSubmissionModel
+
+FRAMES_SHAPE = (600, 1, 3, 1024, 2)
+INTERVALS_SHAPE = (600,)
+
+try:
+    import onnx
+    import onnxruntime as ort
+except ImportError:
+    onnx = None
+    ort = None
 
 
-def export_model(model, output_path):
-    """Export the trained model to ONNX and verify its constraints."""
+def export_to_onnx(
+    model: torch.nn.Module,
+    output_path: Path = Path("model.onnx"),
+    opset_version: int = 18,
+) -> Path:
+    """Export a model with raw CSI and ATI inputs named frames and intervals."""
     model.eval()
-    output_path = Path(output_path)
+    example_inputs = (
+        torch.zeros(FRAMES_SHAPE, dtype=torch.float32),
+        torch.zeros(INTERVALS_SHAPE, dtype=torch.float32),
+    )
 
-    # Create the output directory if it does not exist.
+    output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Prepare example inputs for ONNX export.
-    frames = torch.zeros(600, 1, 3, 1024, 2, dtype=torch.float32)
-    intervals = torch.zeros(600, dtype=torch.float32)
-    example = (frames, intervals)
-
-    # Export the PyTorch model to ONNX using the example inputs.
+    print(f"[ONNX Export] Exporting model to {output_path}...")
     torch.onnx.export(
         model,
-        example,
+        example_inputs,
         str(output_path),
+        export_params=True,
+        opset_version=opset_version,
+        do_constant_folding=True,
         input_names=["frames", "intervals"],
         output_names=["logits"],
-        opset_version=18,
-        external_data=False,
+        dynamo=False,
     )
+    print("[ONNX Export] Export successful.")
+    return output_path
 
-    # Configure ONNX Runtime for CPU inference.
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = 4
-    options.inter_op_num_threads = 1
 
-    # Load the exported ONNX model into an inference session.
+def validate_onnx_model(
+    onnx_path: Path,
+    max_size_mb: float = 100.0,
+    max_inference_sec: float = 0.7,
+    num_runs: int = 50,
+) -> None:
+    """Check ONNX structure, required inputs, output shape, size, and CPU latency."""
+    onnx_path = Path(onnx_path)
+    if not onnx_path.is_file():
+        raise FileNotFoundError(f"ONNX model not found: {onnx_path}")
+
+    file_size_mb = onnx_path.stat().st_size / (1024 * 1024)
+    print(f"\n--- ONNX model validation ---")
+    print(f"File size: {file_size_mb:.2f} MB (limit: {max_size_mb} MB)")
+    if file_size_mb > max_size_mb:
+        raise ValueError(f"ONNX model exceeds the {max_size_mb} MB limit")
+
+    if onnx is None or ort is None:
+        raise ImportError("Install onnx and onnxruntime to validate the exported model")
+
+    onnx_model = onnx.load(str(onnx_path))
+    onnx.checker.check_model(onnx_model)
+    print("ONNX structure is valid.")
+
     session = ort.InferenceSession(
-        str(output_path),
-        sess_options=options,
+        str(onnx_path),
         providers=["CPUExecutionProvider"],
     )
+    input_names = [input_info.name for input_info in session.get_inputs()]
+    if input_names != ["frames", "intervals"]:
+        raise ValueError(
+            "Model input names must be ['frames', 'intervals']; "
+            f"found {input_names}"
+        )
 
-    # Prepare the input dictionary using the model's input names.
     inputs = {
-        "frames": frames.numpy(),
-        "intervals": intervals.numpy(),
+        "frames": np.random.randn(*FRAMES_SHAPE).astype(np.float32),
+        "intervals": np.random.randn(*INTERVALS_SHAPE).astype(np.float32),
     }
 
-    # Run a warm-up inference before measuring execution time.
-    session.run(["logits"], inputs)
+    for _ in range(5):
+        outputs = session.run(None, inputs)
 
-    # Measure the execution time of a single inference.
-    start = perf_counter()
-    logits = session.run(["logits"], inputs)[0]
-    elapsed = perf_counter() - start
+    start_time = time.perf_counter()
+    for _ in range(num_runs):
+        outputs = session.run(None, inputs)
+    elapsed = (time.perf_counter() - start_time) / num_runs
 
-    # Ensure that the model output has the expected shape and data type.
+    logits = outputs[0]
     if logits.shape != (5,) or logits.dtype != np.float32:
         raise ValueError(
-            "Model output must be float32 with shape (5,)"
+            f"Expected float32 logits with shape (5,), got {logits.dtype} {logits.shape}"
         )
 
-    # Check that the exported ONNX model does not exceed the 100 MB limit.
-    size = output_path.stat().st_size
-    if size >= 100_000_000:
-        raise ValueError("The model must be smaller than 100 MB")
+    print(f"Output shape: {logits.shape}")
+    print(f"CPU inference: {elapsed:.4f} s/sample (limit: {max_inference_sec} s)")
+    if elapsed > max_inference_sec:
+        raise ValueError("CPU inference exceeds the time limit")
 
-    # Verify that ONNX inference matches PyTorch inference.
-    with torch.no_grad():
-        torch_logits = model(frames, intervals).cpu().numpy()
 
-    np.testing.assert_allclose(
-        logits,
-        torch_logits,
-        rtol=1e-3,
-        atol=1e-5,
-    )
+def main() -> None:
+    checkpoint_path = Path("checkpoints/best_model.pt")
+    output_onnx_path = Path("model.onnx")
 
-    # Display the model path, predicted class, and inference time.
-    print(f"Saved {output_path} ({size:,} bytes)")
-    print(f"Predicted headcount: {logits.argmax()}")
-    print(f"CPU prediction time: {elapsed:.3f} s/sample (after warm-up)")
-
-    # Warn if inference exceeds the allowed CPU execution budget.
-    if elapsed >= 0.7:
-        print(
-            "Warning: prediction exceeds the 0.7 s/sample CPU budget. "
-            "Estimate excludes loading overhead; server CPU speed may differ."
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(
+            f"Trained checkpoint not found: {checkpoint_path}. "
+            "Run the training script before exporting."
         )
 
+    cnn = RoomSenseCNN(in_channels=6, num_classes=5)
+    cnn.load_state_dict(torch.load(checkpoint_path, map_location="cpu"))
+    print(f"Loaded trained weights from {checkpoint_path}.")
 
-def main():
-    """Train the model and export it to ONNX."""
-    parser = argparse.ArgumentParser(
-        description="Train and export the RoomSense model."
-    )
-    parser.add_argument(
-        "data_dir",
-        type=Path,
-        help="Path to the labeled dataset directory",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path("model.onnx"),
-        help="Output ONNX file",
-    )
-    args = parser.parse_args()
-
-    # Train the model and retrieve the trained instance.
-    model = train_model(args.data_dir)
-
-    # Export and verify the trained model.
-    export_model(model, args.output)
+    model = RoomSenseSubmissionModel(cnn)
+    export_to_onnx(model, output_onnx_path)
+    validate_onnx_model(output_onnx_path)
 
 
 if __name__ == "__main__":

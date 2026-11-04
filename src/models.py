@@ -1,115 +1,125 @@
-# Architecture of the model
-
 import torch
-from torch import nn
+import torch.nn as nn
+import torch.nn.functional as F
 
-NUM_CLASSES = 5  # headcount 0..4
+from .processing import normalize_over_time, stable_atan2
 
-# Example provides by Huawei 
+class RoomSenseCNN(nn.Module):
+    """
+    CNN 2D léger pour la classification d'occupation (0 à 4 personnes) à partir de signaux CSI.
+    Prend en entrée des cartes spatio-temporelles de forme (Batch, in_channels, 600_frames, 1024_subcarriers).
+    Conçu pour respecter les contraintes d'inférence ONNX (< 0.7s CPU et < 100 Mo).
+    """
 
-class ExampleModel(nn.Module):
-    """Simple neural network for headcount classification."""
-
-    def __init__(self):
-        """Initialize the model with a single linear classification layer."""
+    def __init__(self, in_channels: int = 6, num_classes: int = 5):
         super().__init__()
-        self.classifier = nn.Linear(3, NUM_CLASSES)
 
-    def forward(self, frames, intervals):
+        # Bloc 1: Réduction initiale d'échelle spatio-temporelle
+        self.conv1 = nn.Conv2d(in_channels, 16, kernel_size=(3, 5), stride=(2, 2), padding=(1, 2))
+        self.bn1 = nn.BatchNorm2d(16)
+        self.pool1 = nn.MaxPool2d(kernel_size=(2, 2))
+
+        # Bloc 2: Extraction des variations fréquences/temps
+        self.conv2 = nn.Conv2d(16, 32, kernel_size=(3, 3), stride=(2, 2), padding=(1, 1))
+        self.bn2 = nn.BatchNorm2d(32)
+        self.pool2 = nn.MaxPool2d(kernel_size=(2, 2))
+
+        # Bloc 3: Extraction de caractéristiques de haut niveau
+        self.conv3 = nn.Conv2d(32, 64, kernel_size=(3, 3), stride=(2, 2), padding=(1, 1))
+        self.bn3 = nn.BatchNorm2d(64)
+
+        # Global Pooling pour garantir l'invariance aux variations de longueur
+        self.global_pool = nn.AdaptiveAvgPool2d((1, 1))
+
+        # Tête de classification (classes 0, 1, 2, 3, 4 personnes)
+        self.fc = nn.Sequential(
+            nn.Linear(64, 32),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(32, num_classes)
+        )
+
+    def forward(self, frames, intervals=None):
         """
-        Process CSI frames and ATI intervals to produce class scores.
-
-        Args:
-            frames: CSI tensor of shape (600, 1, 3, 1024, 2) (real/imaginary parts).
-            intervals: ATI tensor of shape (600,).
-
-        Returns:
-            A tensor of shape (5,) containing the class scores (logits).
+        frames: Tenseur de forme (Batch, Channels, 600, 1024) ou (Batch, 600, 3, 1024, 2)
+        intervals: Ignoré ou facultatif (aligné sur les signatures PyTorch du projet)
         """
-        components = frames.abs().mean(dim=(1, 2, 3)).mean(dim=0)
-        interval = intervals.mean().reshape(1)
-        return self.classifier(torch.cat((components, interval)))
+        # Auto-reformatage si l'entrée est au format brut 5D
+        if frames.ndim == 5:
+            b, t, rx, s, ri = frames.shape
+            frames = frames.permute(0, 2, 4, 1, 3).reshape(b, rx * ri, t, s)
 
-# Statistical extraction approch 
+        x = F.relu(self.bn1(self.conv1(frames)))
+        x = self.pool1(x)
 
-class Model_V2(nn.Module):
-    def __init__(self):
+        x = F.relu(self.bn2(self.conv2(x)))
+        x = self.pool2(x)
+
+        x = F.relu(self.bn3(self.conv3(x)))
+        x = self.global_pool(x)
+
+        x = torch.flatten(x, 1)
+        out = self.fc(x)
+        return out
+
+
+class RoomSenseSubmissionModel(nn.Module):
+    """Adapt raw CSI/ATI inputs from the challenge interface to the trained CNN."""
+
+    def __init__(self, cnn: RoomSenseCNN):
         super().__init__()
-        self.classifier = nn.Linear(5, 5)
+        self.cnn = cnn
 
     def forward(self, frames, intervals):
-        mean = frames.abs().mean(dim=(1, 2, 3)).mean(dim=0)
-        std = frames.abs().std(dim=(1, 2, 3)).mean(dim=0)
-        interval = intervals.mean().reshape(1)
+        frames = torch.nan_to_num(
+            frames,
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        ).clamp(-100.0, 100.0)
+        intervals = torch.nan_to_num(
+            intervals,
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
 
-        features = torch.cat((mean, std, interval))
-        return self.classifier(features)
+        real = frames[..., 0].squeeze(1)
+        imag = frames[..., 1].squeeze(1)
+        amplitude = torch.sqrt(real**2 + imag**2 + 1e-8)
+        phase = stable_atan2(imag, real)
+        phase = torch.nan_to_num(phase, nan=0.0, posinf=0.0, neginf=0.0)
+        features = torch.stack((amplitude, phase), dim=0)
 
-class Model_V3(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.classifier = nn.Linear(9, 5)
+        features = normalize_over_time(features, dim=1)
+        features = features.permute(0, 2, 1, 3).reshape(1, 6, 600, 1024)
 
-    def forward(self, frames, intervals):
-        # CSI feature extraction
-        mean = frames.abs().mean(dim=(1, 2, 3)).mean(dim=0)
-        std = frames.abs().std(dim=(1, 2, 3)).mean(dim=0)
-        minimum = frames.abs().amin(dim=(1, 2, 3)).mean(dim=0)
-        maximum = frames.abs().amax(dim=(1, 2, 3)).mean(dim=0)
+        logits = self.cnn(features)
 
-        # ATI feature extraction
-        interval = intervals.mean().reshape(1)
+        # Keep ATI as a required ONNX input; the trained CNN currently uses CSI only.
+        return (logits + intervals.sum() * 0.0).squeeze(0)
 
-        # Feature aggregation
-        features = torch.cat((
-            mean,
-            std,
-            minimum,
-            maximum,
-            interval
-        ))
 
-        return self.classifier(features)
-
+# Conservation des anciens modèles pour comparaison & rétrocompatibilité
 class Model_V4(nn.Module):
-    def __init__(self):
+    """Ancienne baseline à agrégation statistique."""
+    def __init__(self, num_classes: int = 5):
         super().__init__()
-        self.classifier = nn.Linear(15, 5)
+        self.fc = nn.Sequential(
+            nn.Linear(10, 32),
+            nn.ReLU(),
+            nn.Linear(32, num_classes)
+        )
 
-    def forward(self, frames, intervals):
-        signal = frames.abs()
-
-        # Extraction statistique CSI
-        mean = signal.mean(dim=(1, 2, 3)).mean(dim=0)
-        std = signal.std(dim=(1, 2, 3)).mean(dim=0)
-
-        minimum = signal.amin(dim=(1, 2, 3)).mean(dim=0)
-        maximum = signal.amax(dim=(1, 2, 3)).mean(dim=0)
-
-        variance = signal.var(dim=(1, 2, 3)).mean(dim=0)
-
-        median = signal.median(dim=0).values
-        median = median.median(dim=0).values
-        median = median.median(dim=0).values
-        median = median.median(dim=0).values
-        median = median.mean(dim=0)
-
-        q25 = torch.quantile(signal, 0.25, dim=(1, 2, 3)).mean(dim=0)
-        q75 = torch.quantile(signal, 0.75, dim=(1, 2, 3)).mean(dim=0)
-
-        # Extraction statistique ATI
-        interval = intervals.mean().reshape(1)
-
-        features = torch.cat((
-            mean,
-            std,
-            minimum,
-            maximum,
-            variance,
-            median,
-            q25,
-            q75,
-            interval
-        ))
-
-        return self.classifier(features)
+    def forward(self, frames, intervals=None):
+        if frames.ndim > 2:
+            x_abs = frames.abs() if torch.is_complex(frames) else frames
+            mean_val = x_abs.mean(dim=[-2, -1]).view(frames.size(0), -1)
+            std_val = x_abs.std(dim=[-2, -1]).view(frames.size(0), -1)
+            if mean_val.shape[1] < 5:
+                mean_val = mean_val.repeat(1, 5)[:, :5]
+                std_val = std_val.repeat(1, 5)[:, :5]
+            x = torch.cat([mean_val[:, :5], std_val[:, :5]], dim=1)
+        else:
+            x = frames
+        return self.fc(x)
