@@ -1,12 +1,13 @@
+# train.py
 
 # Training and evaluation
+
 """Train returns the trained model."""
-# train.py
 from pathlib import Path
 import torch
 from torch import nn
-from models import ExampleModel
-from dataset import get_dataloaders
+from models import StatisticalMLP
+from dataset import get_dataloaders, get_dataloaders_by_room
 
 @torch.no_grad()
 def evaluate(model, val_loader):
@@ -42,7 +43,9 @@ def train_model(
     data_dir,
     epochs=20,
     learning_rate=1e-2,
-    val_ratio=0.2,
+    #val_ratio=0.2,
+    test_rooms=None,
+    val_rooms=None,
     seed=0,
 ):
     """
@@ -59,14 +62,30 @@ def train_model(
         nn.Module: The trained model ready for export.
     """
     torch.manual_seed(seed)
+    
+    """
     train_loader, val_loader = get_dataloaders(data_dir, val_ratio=val_ratio, seed=seed)
 
     print(
         f"Training samples: {len(train_loader.dataset)} | "
         f"Validation samples: {len(val_loader.dataset) if val_loader else 0}"
+    )"""
+    
+    # <--- MODIFICATION 3 : appel de get_dataloaders_by_room au lieu de get_dataloaders
+    train_loader, val_loader, test_loader = get_dataloaders_by_room(
+        data_dir,
+        test_rooms=test_rooms,
+        val_rooms=val_rooms,
+        seed=seed
     )
 
-    model = ExampleModel()
+    print(
+        f"Training samples: {len(train_loader.dataset)} | "
+        f"Validation samples: {len(val_loader.dataset) if val_loader else 0} | "
+        f"Test samples: {len(test_loader.dataset) if test_loader else 0}"
+    )
+
+    model = StatisticalMLP()
     criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
 
@@ -106,6 +125,11 @@ def train_model(
             )
 
         print(message)
+    
+    # <--- MODIFICATION 4 : évaluation sur le jeu de test indépendant
+    if test_loader:
+        test_acc, test_mae = evaluate(model, test_loader)
+        print(f"\nFinal Test Evaluation -> Accuracy: {test_acc:.3f} | MAE: {test_mae:.3f}")
 
     print("Training complete. Returning the trained model.")
     return model
