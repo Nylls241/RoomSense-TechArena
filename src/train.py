@@ -1,144 +1,197 @@
+"""
+train.py - Script principal d'entraînement et de validation pour RoomSense.
+"""
 
-"""Train a RoomSense headcount classifier and return the trained model."""
-
-import csv
-import random
 from pathlib import Path
-
-import blosc2
-import numpy as np
 import torch
-from torch import nn
+import torch.nn as nn
+import torch.optim as optim
+import numpy as np
 
-from models import ExampleModel
+from .dataset import get_dataloaders
+from .models import RoomSenseCNN
+from .processing import DataPipelineTransform
 
-def load_sample(folder, identifier):
-    """Load CSI and ATI data for one sample."""
-    csi = blosc2.load_array(str(folder / f"CSI_{identifier}.b2"))
-    ati = blosc2.load_array(str(folder / f"ATI_{identifier}.b2"))
-    return csi, ati
 
-def prepare(csi, ati):
-    """Convert a sample into the model's input tensors."""
-    frames = csi[:600].view(np.float32).reshape(600, 1, 3, 1024, 2).copy()
-    intervals = ati[:600].copy()
-    intervals[-1] = 0
-
-    return torch.from_numpy(frames), torch.from_numpy(intervals)
-
-def load_dataset(data_dir):
-    """Load sample metadata and keep samples with both data files."""
-    with (data_dir / "samples.csv").open(newline="") as file:
-        rows = list(csv.DictReader(file))
-
-    rows = [
-        row for row in rows
-        if (data_dir / f"CSI_{row['identifier']}.b2").exists()
-        and (data_dir / f"ATI_{row['identifier']}.b2").exists()
-    ]
-
-    if not rows:
-        raise FileNotFoundError(
-            f"No complete samples found in {data_dir}"
-        )
-
-    print(f"Loaded {len(rows)} samples.")
-    return rows
-
-@torch.no_grad()
-def evaluate(model, data_dir, rows):
-    """Evaluate accuracy and mean absolute error."""
-    model.eval()
+def train_one_epoch(model, loader, criterion, optimizer, device):
+    """
+    Exécute une époque d'entraînement.
+    """
+    model.train()
+    running_loss = 0.0
     correct = 0
-    total_error = 0
+    total = 0
 
-    for row in rows:
-        frames, intervals = prepare(
-            *load_sample(data_dir, row["identifier"])
+    for x_batch, intervals_batch, y_batch in loader:
+        x_batch = x_batch.to(device)
+        y_batch = y_batch.to(device)
+
+        optimizer.zero_grad()
+        outputs = model(x_batch, intervals_batch)
+        loss = criterion(outputs, y_batch)
+        loss.backward()
+        optimizer.step()
+
+        running_loss += loss.item() * y_batch.size(0)
+        preds = torch.argmax(outputs, dim=1)
+        correct += (preds == y_batch).sum().item()
+        total += y_batch.size(0)
+
+    epoch_loss = running_loss / max(total, 1)
+    epoch_acc = correct / max(total, 1)
+    return epoch_loss, epoch_acc
+
+
+def evaluate(model, loader, criterion, device):
+    """
+    Évalue le modèle sur le jeu de validation (Loss, Accuracy, MAE).
+    """
+    model.eval()
+    running_loss = 0.0
+    correct = 0
+    total = 0
+    abs_errors = []
+
+    with torch.no_grad():
+        for x_batch, intervals_batch, y_batch in loader:
+            x_batch = x_batch.to(device)
+            y_batch = y_batch.to(device)
+
+            outputs = model(x_batch, intervals_batch)
+            loss = criterion(outputs, y_batch)
+
+            running_loss += loss.item() * y_batch.size(0)
+            preds = torch.argmax(outputs, dim=1)
+            correct += (preds == y_batch).sum().item()
+            total += y_batch.size(0)
+
+            # Calcul de l'erreur absolue moyenne (MAE) sur le nombre de personnes (0 à 4)
+            abs_errors.extend(torch.abs(preds - y_batch).cpu().numpy())
+
+    val_loss = running_loss / max(total, 1)
+    val_acc = correct / max(total, 1)
+    val_mae = float(np.mean(abs_errors)) if abs_errors else 0.0
+    return val_loss, val_acc, val_mae
+
+
+def run_cross_validation(
+    data_dir: Path,
+    n_splits: int = 3,
+    epochs: int = 15,
+    lr: float = 1e-3,
+    batch_size: int = 4,
+    device_str: str = "cpu",
+    save_dir: Path = Path("checkpoints"),
+):
+    """
+    Exécute la validation croisée GroupKFold par pièce et ré-entraîne le modèle final.
+    """
+    save_dir = Path(save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+
+    device = torch.device(device_str if torch.cuda.is_available() and device_str != "cpu" else "cpu")
+    print(f"[Train] Device utilisé : {device}")
+
+    transform = DataPipelineTransform(normalize_subcarriers=True)
+
+    fold_accuracies = []
+    fold_maes = []
+
+    print("\n" + "=" * 55)
+    print(f" Démarrage de la Cross-Validation GroupKFold ({n_splits} Folds)")
+    print("=" * 55)
+
+    for fold in range(n_splits):
+        print(f"\n--- Fold {fold + 1} / {n_splits} ---")
+
+        train_loader, val_loader = get_dataloaders(
+            data_dir=data_dir,
+            n_splits=n_splits,
+            fold_index=fold,
+            batch_size=batch_size,
+            transform=transform,
+            format_for_cnn=True,
         )
 
-        prediction = model(frames, intervals).argmax().item()
-        target = int(row["headcount"])
+        model = RoomSenseCNN(in_channels=6, num_classes=5).to(device)
+        criterion = nn.CrossEntropyLoss()
+        optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
-        correct += int(prediction == target)
-        total_error += abs(prediction - target)
+        best_val_acc = 0.0
+        best_val_mae = float("inf")
 
-    count = len(rows)
-    return correct / count, total_error / count
+        for epoch in range(1, epochs + 1):
+            train_loss, train_acc = train_one_epoch(model, train_loader, criterion, optimizer, device)
+            val_loss, val_acc, val_mae = evaluate(model, val_loader, criterion, device)
+            scheduler.step()
 
-def train_model(
-    data_dir,
-    epochs=1,
-    learning_rate=1e-2,
-    val_ratio=0.2,
-    seed=0,
-):
-    """Train the model and return it to the calling module."""
-    random.seed(seed)
-    torch.manual_seed(seed)
+            if val_acc > best_val_acc:
+                best_val_acc = val_acc
+                best_val_mae = val_mae
+                torch.save(model.state_dict(), save_dir / f"model_fold_{fold}.pt")
 
-    data_dir = Path(data_dir)
-    rows = load_dataset(data_dir)
+            if epoch % 5 == 0 or epoch == epochs:
+                print(
+                    f"Epoch {epoch:02d}/{epochs:02d} | "
+                    f"Train Loss: {train_loss:.4f} | Train Acc: {train_acc*100:.1f}% | "
+                    f"Val Loss: {val_loss:.4f} | Val Acc: {val_acc*100:.1f}% | Val MAE: {val_mae:.4f}"
+                )
 
-    # Split the samples into training and validation sets.
-    random.shuffle(rows)
+        print(f"--> Meilleur résultat Fold {fold + 1} : Val Acc = {best_val_acc*100:.1f}% | Val MAE = {best_val_mae:.4f}")
+        fold_accuracies.append(best_val_acc)
+        fold_maes.append(best_val_mae)
 
-    if len(rows) > 1:
-        val_count = max(1, int(len(rows) * val_ratio))
-        val_rows = rows[:val_count]
-        train_rows = rows[val_count:]
-    else:
-        train_rows = rows
-        val_rows = []
+    print("\n" + "=" * 55)
+    print(" RÉSULTATS GLOBAUX DE CROSS-VALIDATION")
+    print("=" * 55)
+    print(f"Accuracy moyenne : {np.mean(fold_accuracies)*100:.2f}% (+/- {np.std(fold_accuracies)*100:.2f}%)")
+    print(f"MAE moyen        : {np.mean(fold_maes):.4f} (+/- {np.std(fold_maes):.4f})")
+    print("=" * 55)
 
-    if not train_rows:
-        raise ValueError("No training samples available.")
-
-    print(
-        f"Training samples: {len(train_rows)} | "
-        f"Validation samples: {len(val_rows)}"
+    # Entraînement du modèle final sur TOUTES les données (pour export ONNX)
+    print("\n--- Entraînement du modèle final sur 100% des données ---")
+    full_train_loader, _ = get_dataloaders(
+        data_dir=data_dir,
+        n_splits=n_splits,
+        fold_index=None,  # Tous les échantillons
+        batch_size=batch_size,
+        transform=transform,
+        format_for_cnn=True,
     )
 
-    model = ExampleModel()
-    criterion = nn.CrossEntropyLoss()
-    optimizer = torch.optim.Adam(
-        model.parameters(), lr=learning_rate
-    )
+    final_model = RoomSenseCNN(in_channels=6, num_classes=5).to(device)
+    optimizer = optim.AdamW(final_model.parameters(), lr=lr, weight_decay=1e-4)
 
     for epoch in range(1, epochs + 1):
-        model.train()
-        random.shuffle(train_rows)
-        total_loss = 0.0
+        loss, acc = train_one_epoch(final_model, full_train_loader, criterion, optimizer, device)
 
-        for row in train_rows:
-            frames, intervals = prepare(
-                *load_sample(data_dir, row["identifier"])
-            )
-            target = torch.tensor([int(row["headcount"])])
+    final_path = save_dir / "best_model.pt"
+    torch.save(final_model.state_dict(), final_path)
+    print(f"[Succès] Modèle final sauvegardé dans : {final_path}")
+    return final_model
 
-            optimizer.zero_grad()
 
-            logits = model(frames, intervals)
-            loss = criterion(logits.unsqueeze(0), target)
+if __name__ == "__main__":
+    import argparse
 
-            loss.backward()
-            optimizer.step()
+    parser = argparse.ArgumentParser(description="RoomSense - Script d'entraînement CNN")
+    parser.add_argument("--data_dir", type=str, default="data/labeled", help="Dossier contenant les données (.b2 et samples.csv)")
+    parser.add_argument("--epochs", type=int, default=15, help="Nombre d'époques par fold")
+    parser.add_argument("--batch_size", type=int, default=4, help="Taille des batchs")
+    parser.add_argument("--lr", type=float, default=1e-3, help="Taux d'apprentissage")
+    parser.add_argument("--n_splits", type=int, default=3, help="Nombre de folds GroupKFold")
 
-            total_loss += loss.item()
+    args = parser.parse_args()
 
-        message = (
-            f"Epoch {epoch}/{epochs} - "
-            f"loss: {total_loss / len(train_rows):.4f}"
+    data_path = Path(args.data_dir)
+    if not data_path.exists():
+        print(f"[Info] Le chemin {data_path} n'existe pas encore localement. Prêt pour l'exécution avec les données.")
+    else:
+        run_cross_validation(
+            data_dir=data_path,
+            n_splits=args.n_splits,
+            epochs=args.epochs,
+            lr=args.lr,
+            batch_size=args.batch_size,
         )
-
-        if val_rows:
-            accuracy, mae = evaluate(model, data_dir, val_rows)
-            message += (
-                f" - validation accuracy: {accuracy:.3f}"
-                f" - validation MAE: {mae:.3f}"
-            )
-
-        print(message)
-
-    print("Training complete. Returning the trained model.")
-    return model
