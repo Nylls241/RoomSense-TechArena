@@ -1,135 +1,163 @@
-# train.py
+"""Room-grouped cross-validation and final training orchestration."""
 
-# Training and evaluation
-
-"""Train returns the trained model."""
 from pathlib import Path
+
+import numpy as np
 import torch
 from torch import nn
-from models import StatisticalMLP
-from dataset import get_dataloaders, get_dataloaders_by_room
+
+if __package__:
+    from .dataset import (
+        get_cross_validation_loaders,
+        get_full_training_loader,
+    )
+    from .models import StatisticalMLP
+else:
+    from dataset import get_cross_validation_loaders, get_full_training_loader
+    from models import StatisticalMLP
+
 
 @torch.no_grad()
-def evaluate(model, val_loader):
-    """
-    Evaluate validation accuracy and mean absolute error (MAE).
-
-    Args:
-        model (nn.Module): The neural network model to evaluate.
-        val_loader (DataLoader): DataLoader yielding validation batches.
-
-    Returns:
-        tuple: (accuracy, MAE) metrics over the validation dataset.
-    """
+def evaluate(model: nn.Module, val_loader) -> tuple[float, float]:
+    """Return exact accuracy and headcount MAE for a validation loader."""
     model.eval()
     correct = 0
     total_error = 0
     count = 0
 
     for frames, intervals, targets in val_loader:
-        # Process samples within the current batch
-        for i in range(frames.size(0)):
-            logits = model(frames[i], intervals[i])
-            prediction = logits.argmax().item()
-            target = targets[i].item()
-
+        for index in range(frames.size(0)):
+            logits = model(frames[index], intervals[index])
+            prediction = int(logits.argmax().item())
+            target = int(targets[index].item())
             correct += int(prediction == target)
             total_error += abs(prediction - target)
             count += 1
 
+    if count == 0:
+        raise ValueError("Cannot evaluate an empty validation loader")
     return correct / count, total_error / count
 
-def train_model(
-    data_dir,
-    epochs=20,
-    learning_rate=1e-2,
-    #val_ratio=0.2,
-    test_rooms=None,
-    val_rooms=None,
-    seed=0,
-):
-    """
-    Train the headcount model and return the trained PyTorch instance.
 
-    Args:
-        data_dir (str or Path): Path to the labeled dataset directory.
-        epochs (int): Number of training epochs.
-        learning_rate (float): Learning rate for the Adam optimizer.
-        val_ratio (float): Ratio of data used for validation.
-        seed (int): Seed for reproducibility.
-
-    Returns:
-        nn.Module: The trained model ready for export.
-    """
-    torch.manual_seed(seed)
-    
-    """
-    train_loader, val_loader = get_dataloaders(data_dir, val_ratio=val_ratio, seed=seed)
-
-    print(
-        f"Training samples: {len(train_loader.dataset)} | "
-        f"Validation samples: {len(val_loader.dataset) if val_loader else 0}"
-    )"""
-    
-    # <--- MODIFICATION 3 : appel de get_dataloaders_by_room au lieu de get_dataloaders
-    train_loader, val_loader, test_loader = get_dataloaders_by_room(
-        data_dir,
-        test_rooms=test_rooms,
-        val_rooms=val_rooms,
-        seed=seed
-    )
-
-    print(
-        f"Training samples: {len(train_loader.dataset)} | "
-        f"Validation samples: {len(val_loader.dataset) if val_loader else 0} | "
-        f"Test samples: {len(test_loader.dataset) if test_loader else 0}"
-    )
-
-    model = StatisticalMLP()
+def _train_epochs(
+    model: nn.Module,
+    train_loader,
+    epochs: int,
+    learning_rate: float,
+    val_loader=None,
+) -> tuple[float, float] | None:
     criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+    last_metrics = None
 
     for epoch in range(1, epochs + 1):
         model.train()
         total_loss = 0.0
+        sample_count = 0
 
         for frames, intervals, targets in train_loader:
-            # Unpack individual sample from loader
+            for index in range(frames.size(0)):
+                optimizer.zero_grad()
+                logits = model(frames[index], intervals[index])
+                loss = criterion(
+                    logits.unsqueeze(0),
+                    targets[index].unsqueeze(0),
+                )
+                loss.backward()
+                optimizer.step()
+                total_loss += loss.item()
+                sample_count += 1
 
-            # 1. Prepare the input
-            frame, interval, target = frames[0], intervals[0], targets[0]
-
-            # 2. Reset gradients
-            optimizer.zero_grad()
-
-            # 3. Forward pass
-            logits = model(frame, interval)
-
-            # 4. Compute loss
-            loss = criterion(logits.unsqueeze(0), target.unsqueeze(0))
-
-            # 5. Backward pass
-            loss.backward()
-
-            # 6. Update model parameters
-            optimizer.step()
-
-            total_loss += loss.item()
-
-        message = f"Epoch {epoch}/{epochs} - loss: {total_loss / len(train_loader):.4f}"
-        if val_loader:
+        message = (
+            f"Epoch {epoch}/{epochs} - "
+            f"loss: {total_loss / max(sample_count, 1):.4f}"
+        )
+        if val_loader is not None:
             accuracy, mae = evaluate(model, val_loader)
-            message += (
-                f" - validation accuracy: {accuracy:.3f}"
-                f" - validation MAE: {mae:.3f}"
-            )
-
+            last_metrics = (accuracy, mae)
+            message += f" - validation accuracy: {accuracy:.3f} - validation MAE: {mae:.3f}"
         print(message)
-    
-    # <--- MODIFICATION 4 : évaluation sur le jeu de test indépendant
-    if test_loader:
-        test_acc, test_mae = evaluate(model, test_loader)
-        print(f"\nFinal Test Evaluation -> Accuracy: {test_acc:.3f} | MAE: {test_mae:.3f}")
 
+    return last_metrics
+
+
+def run_cross_validation(
+    data_dir: str | Path,
+    n_splits: int = 3,
+    epochs: int = 20,
+    learning_rate: float = 1e-2,
+    seed: int = 0,
+) -> list[tuple[float, float]]:
+    """Train and evaluate a fresh model on every room-grouped fold."""
+    fold_metrics = []
+    for fold_index in range(n_splits):
+        print(f"\n--- Cross-validation fold {fold_index + 1}/{n_splits} ---")
+        train_loader, val_loader = get_cross_validation_loaders(
+            data_dir,
+            fold_index=fold_index,
+            n_splits=n_splits,
+            seed=seed,
+        )
+        torch.manual_seed(seed + fold_index)
+        model = StatisticalMLP()
+        metrics = _train_epochs(
+            model,
+            train_loader,
+            epochs,
+            learning_rate,
+            val_loader,
+        )
+        if metrics is None:
+            raise RuntimeError("Cross-validation fold did not produce validation metrics")
+        fold_metrics.append(metrics)
+        print(
+            f"Fold {fold_index + 1}: accuracy={metrics[0]:.3f}, "
+            f"MAE={metrics[1]:.3f}"
+        )
+
+    accuracies = [accuracy for accuracy, _ in fold_metrics]
+    maes = [mae for _, mae in fold_metrics]
+    print(
+        "\nCross-validation summary: "
+        f"accuracy={np.mean(accuracies):.3f} +/- {np.std(accuracies):.3f}, "
+        f"MAE={np.mean(maes):.3f} +/- {np.std(maes):.3f}"
+    )
+    return fold_metrics
+
+
+def train_model(
+    data_dir: str | Path,
+    epochs: int = 20,
+    learning_rate: float = 1e-2,
+    test_rooms: list | None = None,
+    val_rooms: list | None = None,
+    seed: int = 0,
+    n_splits: int = 3,
+) -> nn.Module:
+    """Cross-validate by room, then train the returned model on all samples."""
+    if test_rooms is not None or val_rooms is not None:
+        raise ValueError(
+            "Explicit room holdout arguments are not supported by the "
+            "cross-validation training path; use n_splits instead."
+        )
+
+    run_cross_validation(
+        data_dir,
+        n_splits=n_splits,
+        epochs=epochs,
+        learning_rate=learning_rate,
+        seed=seed,
+    )
+
+    print("\n--- Training final model on all complete labelled samples ---")
+    train_loader = get_full_training_loader(data_dir, seed=seed)
+    torch.manual_seed(seed)
+    model = StatisticalMLP()
+    _train_epochs(
+        model,
+        train_loader,
+        epochs,
+        learning_rate,
+    )
     print("Training complete. Returning the trained model.")
     return model
