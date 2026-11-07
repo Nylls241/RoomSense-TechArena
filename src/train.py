@@ -1,5 +1,6 @@
 """Room-grouped cross-validation and final training orchestration."""
 
+import argparse
 from pathlib import Path
 
 import numpy as np
@@ -161,3 +162,42 @@ def train_model(
     )
     print("Training complete. Returning the trained model.")
     return model
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Train RoomSense on labelled CSI/ATI samples."
+    )
+    parser.add_argument(
+        "data_dir",
+        nargs="?",
+        type=Path,
+        default=Path("data/labeled"),
+        help="Directory containing samples.csv and CSI/ATI files "
+        "(default: data/labeled)",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("model.pt"),
+        help="Path for the trained PyTorch state dict (default: model.pt)",
+    )
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--learning-rate", type=float, default=1e-2)
+    parser.add_argument("--n-splits", type=int, default=3)
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args()
+
+    model = train_model(
+        args.data_dir,
+        epochs=args.epochs,
+        learning_rate=args.learning_rate,
+        n_splits=args.n_splits,
+        seed=args.seed,
+    )
+    torch.save(model.state_dict(), args.output)
+    print(f"Saved trained model weights to {args.output}")
+
+
+if __name__ == "__main__":
+    main()
