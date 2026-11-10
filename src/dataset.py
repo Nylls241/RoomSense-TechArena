@@ -1,226 +1,219 @@
-# dataset.py
+"""Metadata loading, PyTorch Dataset, and loaders for RoomSense samples."""
+
 import csv
+from collections import Counter
 from pathlib import Path
+from typing import Callable, Mapping, Sequence
+
 import blosc2
 import numpy as np
-from collections import Counter, defaultdict
 import torch
-from torch.utils.data import Dataset, DataLoader
-from processing import DataCleaner, DataPipelineTransform
+from torch.utils.data import DataLoader, Dataset
 
-def load_sample_raw(folder: Path, identifier: str):
-    """
-    Load raw CSI and ATI array data from .b2 files for a given sample.
-    """
-    csi = blosc2.load_array(str(folder / f"CSI_{identifier}.b2"))
-    ati = blosc2.load_array(str(folder / f"ATI_{identifier}.b2"))
-    return csi, ati
+try:
+    from .processing import DataCleaner
+    from .splits import get_group_stratified_splits
+except ImportError:
+    from processing import DataCleaner
+    from splits import get_group_stratified_splits
 
-class RoomSenseDataset(Dataset):
-    """
-    PyTorch Dataset for RoomSense headcount classification.
-    Delegates signal cleaning and transformations to processing.py.
-    """
 
-    def __init__(self, data_dir: Path, rows: list, transform: DataPipelineTransform = None):
-        self.data_dir = Path(data_dir)
-        self.rows = rows
-        self.cleaner = DataCleaner()
-        self.transform = transform
+def read_sample_rows(data_dir: Path) -> list[dict[str, str]]:
+    """Read metadata rows from samples.csv."""
+    metadata_path = Path(data_dir) / "samples.csv"
+    with metadata_path.open(newline="", encoding="utf-8-sig") as file:
+        return list(csv.DictReader(file))
 
-    def __len__(self):
-        return len(self.rows)
 
-    def __getitem__(self, idx):
-        row = self.rows[idx]
-        identifier = row["identifier"]
-        target = int(row["headcount"])
-
-        csi_raw, ati_raw = load_sample_raw(self.data_dir, identifier)
-
-        # --- Reshaping & Formatting ---
-        frames = csi_raw[:600].view(np.float32).reshape(600, 1, 3, 1024, 2).copy()
-        intervals = ati_raw[:600].copy()
-
-        # --- 1. Data Cleaning (via processing.py) ---
-        frames, intervals = self.cleaner(frames, intervals)
-
-        # Convert to PyTorch Tensors
-        frames_tensor = torch.from_numpy(frames)
-        intervals_tensor = torch.from_numpy(intervals)
-
-        # --- 2. Transformations / Normalization / PCA (via processing.py) ---
-        if self.transform is not None:
-            amplitude, phase, intervals_tensor = self.transform(frames_tensor, intervals_tensor)
-            return amplitude, phase, intervals_tensor, torch.tensor(target, dtype=torch.long)
-
-        return frames_tensor, intervals_tensor, torch.tensor(target, dtype=torch.long)
-
-def get_dataloaders(data_dir: Path, val_ratio=0.2, seed=0, batch_size=1, num_workers=0, transform=None):
-    """
-    Parse metadata, filter invalid samples, and return PyTorch DataLoaders.
-    """
+def filter_rows_with_data(
+    data_dir: Path,
+    rows: Sequence[Mapping[str, str]],
+) -> tuple[list[dict[str, str]], dict[str, list[str]]]:
+    """Keep rows with both CSI and ATI files and report missing files."""
     data_dir = Path(data_dir)
-    with (data_dir / "samples.csv").open(newline="") as file:
-        rows = list(csv.DictReader(file))
-
-    # Metadata filtering: verify that both CSI and ATI files exist
-    """valid_rows = [
-        row for row in rows
-        if (data_dir / f"CSI_{row['identifier']}.b2").exists()
-        and (data_dir / f"ATI_{row['identifier']}.b2").exists()
-    ]
-
-    if not valid_rows:
-        raise FileNotFoundError(f"No complete samples found in {data_dir}")"""
-
-    # Check which CSI and ATI files are missing
     valid_rows = []
     missing_csi = []
     missing_ati = []
 
-    for row in rows:
+    for source_row in rows:
+        row = dict(source_row)
         identifier = row["identifier"]
-
-        csi_path = data_dir / f"CSI_{identifier}.b2"
-        ati_path = data_dir / f"ATI_{identifier}.b2"
-
-        if not csi_path.exists():
+        csi_exists = (data_dir / f"CSI_{identifier}.b2").is_file()
+        ati_exists = (data_dir / f"ATI_{identifier}.b2").is_file()
+        if not csi_exists:
             missing_csi.append(identifier)
-
-        if not ati_path.exists():
+        if not ati_exists:
             missing_ati.append(identifier)
-
-        if csi_path.exists() and ati_path.exists():
+        if csi_exists and ati_exists:
             valid_rows.append(row)
 
-    print(f"Total rows: {len(rows)}")
-    print(f"Valid samples: {len(valid_rows)}")
-    print(f"Missing CSI files: {len(missing_csi)}")
-    print(f"Missing ATI files: {len(missing_ati)}")
+    if not valid_rows:
+        raise FileNotFoundError(f"No complete samples found in {data_dir}")
+    return valid_rows, {"csi": missing_csi, "ati": missing_ati}
 
-    print("Identifiers with missing CSI:", missing_csi)
-    print("Identifiers with missing ATI:", missing_ati)
-    # Reproducible random train/validation split
-    rng = np.random.default_rng(seed)
-    rng.shuffle(valid_rows)
 
-    if len(valid_rows) > 1:
-        val_count = max(1, int(len(valid_rows) * val_ratio))
-        val_rows = valid_rows[:val_count]
-        train_rows = valid_rows[val_count:]
-    else:
-        train_rows = valid_rows
-        val_rows = []
-    
+def class_distribution(
+    rows: Sequence[Mapping[str, str]],
+) -> dict[int, int]:
+    """Count samples by headcount, including missing classes."""
+    counts = Counter(int(row["headcount"]) for row in rows)
+    return {class_id: counts[class_id] for class_id in range(5)}
 
-    class_distribution = Counter(
-        int(row["headcount"]) for row in valid_rows
+
+def load_sample_raw(folder: Path, identifier: str) -> tuple[np.ndarray, np.ndarray]:
+    """Load raw CSI and ATI arrays for one sample."""
+    folder = Path(folder)
+    csi = blosc2.load_array(str(folder / f"CSI_{identifier}.b2"))
+    ati = blosc2.load_array(str(folder / f"ATI_{identifier}.b2"))
+    return csi, ati
+
+
+class RoomSenseDataset(Dataset):
+    """Load and transform the first 600 frames for each labelled sample."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        rows: Sequence[Mapping[str, str]],
+        transform: Callable | None = None,
+    ):
+        self.data_dir = Path(data_dir)
+        self.rows = [dict(row) for row in rows]
+        self.cleaner = DataCleaner()
+        self.transform = transform
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(
+        self,
+        idx: int,
+    ) -> tuple[torch.Tensor, ...]:
+        row = self.rows[idx]
+        identifier = row["identifier"]
+        target = torch.tensor(int(row["headcount"]), dtype=torch.long)
+        csi_raw, ati_raw = load_sample_raw(self.data_dir, identifier)
+
+        if csi_raw.shape[0] < 600 or ati_raw.shape[0] < 600:
+            raise ValueError(
+                f"Sample {identifier} must contain at least 600 CSI and ATI "
+                f"frames; found {csi_raw.shape[0]} CSI and {ati_raw.shape[0]} ATI"
+            )
+
+        frames = csi_raw[:600].view(np.float32).reshape(
+            600,
+            1,
+            3,
+            1024,
+            2,
+        ).copy()
+        intervals = ati_raw[:600].copy()
+        frames, intervals = self.cleaner(frames, intervals)
+        frames_tensor = torch.from_numpy(frames)
+        intervals_tensor = torch.from_numpy(intervals)
+
+        if self.transform is not None:
+            amplitude, phase, intervals_tensor = self.transform(
+                frames_tensor,
+                intervals_tensor,
+            )
+            return amplitude, phase, intervals_tensor, target
+
+        return frames_tensor, intervals_tensor, target
+
+
+def _make_loader(
+    data_dir: Path,
+    rows: list[dict[str, str]],
+    batch_size: int,
+    num_workers: int,
+    transform: Callable | None,
+    shuffle: bool,
+    seed: int,
+) -> DataLoader:
+    dataset = RoomSenseDataset(data_dir, rows, transform=transform)
+    generator = torch.Generator().manual_seed(seed)
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=num_workers,
+        generator=generator,
     )
 
-    print("\nClass distribution:")
-    for headcount in range(5):
-        print(f"{headcount} occupant(s): {class_distribution[headcount]}")
 
-    # Display dataset statistics
-    print(f"Rows in samples.csv: {len(rows)}")
-    print(f"Valid samples: {len(valid_rows)}")
-    print(f"Training samples: {len(train_rows)}")
-    print(f"Validation samples: {len(val_rows)}")
-
-    train_ds = RoomSenseDataset(data_dir, train_rows, transform=transform)
-    val_ds = RoomSenseDataset(data_dir, val_rows, transform=transform) if val_rows else None
-
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers)
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers) if val_ds else None
-
-    return train_loader, val_loader
-
-def get_dataloaders_by_room(
+def get_cross_validation_loaders(
     data_dir: Path,
-    test_rooms: list = None,
-    val_rooms: list = None,
+    fold_index: int,
+    n_splits: int = 3,
     seed: int = 0,
     batch_size: int = 1,
     num_workers: int = 0,
-    transform=None,
-):
-    """
-    Parse metadata, filter invalid samples, and split data into isolated 
-    Train, Validation, and Test sets based on room/layout.
-
-    Args:
-        data_dir (Path): Path to the labeled dataset directory.
-        test_rooms (list, optional): Explicit list of room identifiers for testing.
-        val_rooms (list, optional): Explicit list of room identifiers for validation.
-        seed (int): Seed for reproducible random room splitting.
-        batch_size (int): Batch size for data loaders.
-        num_workers (int): Number of worker subprocesses for data loading.
-        transform (callable, optional): Signal transformation pipeline.
-
-    Returns:
-        tuple: (train_loader, val_loader, test_loader)
-    """
+    transform: Callable | None = None,
+) -> tuple[DataLoader, DataLoader]:
+    """Build train and validation loaders for one room-grouped fold."""
     data_dir = Path(data_dir)
-    with (data_dir / "samples.csv").open(newline="") as file:
-        rows = list(csv.DictReader(file))
+    rows, missing = filter_rows_with_data(data_dir, read_sample_rows(data_dir))
+    if not 0 <= fold_index < n_splits:
+        raise ValueError(f"fold_index must be between 0 and {n_splits - 1}")
 
-    # 1. Filter valid samples with existing CSI and ATI files
-    valid_rows = []
-    for row in rows:
-        identifier = row["identifier"]
-        if (data_dir / f"CSI_{identifier}.b2").exists() and (data_dir / f"ATI_{identifier}.b2").exists():
-            valid_rows.append(row)
+    splits = get_group_stratified_splits(rows, n_splits=n_splits, seed=seed)
+    train_indices, validation_indices = splits[fold_index]
+    train_rows = [rows[index] for index in train_indices]
+    validation_rows = [rows[index] for index in validation_indices]
 
-    # 2. Group samples by room (or layout)
-    rooms_map = defaultdict(list)
-    for row in valid_rows:
-        room_id = row.get("room", row.get("layout", "unknown"))
-        rooms_map[room_id].append(row)
+    print(
+        f"[Data] Valid={len(rows)} | missing CSI={len(missing['csi'])} | "
+        f"missing ATI={len(missing['ati'])}"
+    )
+    print(
+        f"[Fold {fold_index + 1}/{n_splits}] "
+        f"train={len(train_rows)} {class_distribution(train_rows)} | "
+        f"validation={len(validation_rows)} "
+        f"{class_distribution(validation_rows)}"
+    )
 
-    all_rooms = sorted(list(rooms_map.keys()))
-    print(f"Detected rooms ({len(all_rooms)}): {all_rooms}")
+    train_loader = _make_loader(
+        data_dir,
+        train_rows,
+        batch_size,
+        num_workers,
+        transform,
+        True,
+        seed + fold_index,
+    )
+    validation_loader = _make_loader(
+        data_dir,
+        validation_rows,
+        batch_size,
+        num_workers,
+        transform,
+        False,
+        seed,
+    )
+    return train_loader, validation_loader
 
-    # 3. Assign rooms to Train / Val / Test sets
-    if test_rooms is None or val_rooms is None:
-        rng = np.random.default_rng(seed)
-        shuffled_rooms = all_rooms.copy()
-        rng.shuffle(shuffled_rooms)
 
-        if len(shuffled_rooms) >= 3:
-            test_rooms = [shuffled_rooms[0]]
-            val_rooms = [shuffled_rooms[1]]
-            train_rooms = shuffled_rooms[2:]
-        else:
-            val_rooms = [shuffled_rooms[0]]
-            test_rooms = []
-            train_rooms = shuffled_rooms[1:] if len(shuffled_rooms) > 1 else shuffled_rooms
-    else:
-        train_rooms = [r for r in all_rooms if r not in val_rooms and r not in test_rooms]
-
-    # 4. Reconstruct sample lists
-    train_rows = [row for r in train_rooms for row in rooms_map[r]]
-    val_rows = [row for r in val_rooms for row in rooms_map[r]]
-    test_rows = [row for r in test_rooms for row in rooms_map[r]]
-
-    # 5. Print summary and class distribution
-    print("\n--- Split Breakdown by Room ---")
-    print(f"Train rooms: {train_rooms} ({len(train_rows)} samples)")
-    print(f"Val rooms  : {val_rooms} ({len(val_rows)} samples)")
-    print(f"Test rooms : {test_rooms} ({len(test_rows)} samples)")
-
-    print("\nTraining class distribution:")
-    train_dist = Counter(int(r["headcount"]) for r in train_rows)
-    for k in range(5):
-        print(f"  {k} occupant(s): {train_dist[k]}")
-
-    # 6. Instantiate Datasets and DataLoaders
-    train_ds = RoomSenseDataset(data_dir, train_rows, transform=transform)
-    val_ds = RoomSenseDataset(data_dir, val_rows, transform=transform) if val_rows else None
-    test_ds = RoomSenseDataset(data_dir, test_rows, transform=transform) if test_rows else None
-
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers)
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers) if val_ds else None
-    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers) if test_ds else None
-
-    return train_loader, val_loader, test_loader
+def get_full_training_loader(
+    data_dir: Path,
+    seed: int = 0,
+    batch_size: int = 1,
+    num_workers: int = 0,
+    transform: Callable | None = None,
+) -> DataLoader:
+    """Build a shuffled loader from all complete labelled samples."""
+    data_dir = Path(data_dir)
+    rows, missing = filter_rows_with_data(data_dir, read_sample_rows(data_dir))
+    print(
+        f"[Data] Full training={len(rows)} {class_distribution(rows)} | "
+        f"missing CSI={len(missing['csi'])} | missing ATI={len(missing['ati'])}"
+    )
+    return _make_loader(
+        data_dir,
+        rows,
+        batch_size,
+        num_workers,
+        transform,
+        True,
+        seed,
+    )

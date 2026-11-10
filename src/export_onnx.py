@@ -9,7 +9,7 @@ import numpy as np
 import onnxruntime as ort
 import torch
 
-from train import train_model
+from src.train_V1 import train_model
 
 
 def export_model(model, output_path):
