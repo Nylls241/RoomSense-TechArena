@@ -1,3 +1,4 @@
+# train.py
 """Room-grouped cross-validation and final training orchestration."""
 
 import argparse
@@ -7,13 +8,13 @@ import numpy as np
 import torch
 from torch import nn
 
-if __package__:
-    from .dataset import (
+try:
+    from dataset import (
         get_cross_validation_loaders,
         get_full_training_loader,
     )
-    from .models import StatisticalMLP
-else:
+    from models import StatisticalMLP
+except ImportError:
     from dataset import get_cross_validation_loaders, get_full_training_loader
     from models import StatisticalMLP
 
@@ -173,8 +174,7 @@ def main() -> None:
         nargs="?",
         type=Path,
         default=Path("data/labeled"),
-        help="Directory containing samples.csv and CSI/ATI files "
-        "(default: data/labeled)",
+        help="Directory containing samples.csv and CSI/ATI files (default: data/labeled)",
     )
     parser.add_argument(
         "--output",
@@ -199,5 +199,5 @@ def main() -> None:
     print(f"Saved trained model weights to {args.output}")
 
 
-if __name__ == "__main__":
-    main()
+#if __name__ == "__main__":
+#    main()

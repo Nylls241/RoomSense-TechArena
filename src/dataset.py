@@ -1,3 +1,4 @@
+# dataset.py
 """Metadata loading, PyTorch Dataset, and loaders for RoomSense samples."""
 
 import csv

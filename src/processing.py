@@ -4,9 +4,7 @@ Data Processing and Feature Engineering Module for RoomSense.
 
 Applies data engineering techniques:
 - Cleaning & outlier suppression (clipping, nan-handling)
-- Normalization (Standard Z-Score & MinMax)
-- Dimensionality reduction via PCA (Analyse en Composantes Principales)
-- Signal feature extraction (Amplitude, Phase, Spatial Mean)
+- Signal feature extraction (Amplitude, Phase)
 """
 
 import numpy as np

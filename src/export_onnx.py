@@ -1,4 +1,4 @@
-# Model export in ONNX format
+# export_onnx.py
 """Train a RoomSense model and export it to ONNX."""
 
 import argparse
@@ -9,7 +9,7 @@ import numpy as np
 import onnxruntime as ort
 import torch
 
-from src.train_V1 import train_model
+from train import train_model
 
 
 def export_model(model, output_path):
@@ -115,7 +115,7 @@ def main():
     )
     args = parser.parse_args()
 
-    # Train the model and retrieve the trained instance.
+    # Train the model and retrieve the trained instance via train.py.
     model = train_model(args.data_dir)
 
     # Export and verify the trained model.

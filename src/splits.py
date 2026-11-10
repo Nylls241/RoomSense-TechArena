@@ -1,3 +1,4 @@
+# splits.py
 """Room-grouped, class-balanced cross-validation split generation."""
 
 from collections import Counter, defaultdict
