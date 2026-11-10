@@ -70,7 +70,7 @@ def load_sample_raw(folder: Path, identifier: str) -> tuple[np.ndarray, np.ndarr
 
 
 class RoomSenseDataset(Dataset):
-    """Load and transform the first 600 frames for each labelled sample."""
+    """Load and transform 600 frames for labelled and pseudo-labelled samples."""
 
     def __init__(
         self,
@@ -93,22 +93,34 @@ class RoomSenseDataset(Dataset):
         row = self.rows[idx]
         identifier = row["identifier"]
         target = torch.tensor(int(row["headcount"]), dtype=torch.long)
-        csi_raw, ati_raw = load_sample_raw(self.data_dir, identifier)
 
-        if csi_raw.shape[0] < 600 or ati_raw.shape[0] < 600:
+        # 1. Utilisation du dossier surchargé si présent (pour les pseudo-labels dans data/unlabeled)
+        sample_dir = Path(row.get("data_dir_override", self.data_dir))
+
+        # 2. Fenêtrage dynamique (window_index = 0 par défaut pour les échantillons supervisés)
+        window_index = int(row.get("window_index", 0))
+        start_frame = window_index * 600
+        end_frame = start_frame + 600
+
+        # Chargement depuis le répertoire approprié (sample_dir)
+        csi_raw, ati_raw = load_sample_raw(sample_dir, identifier)
+
+        if csi_raw.shape[0] < end_frame or ati_raw.shape[0] < end_frame:
             raise ValueError(
-                f"Sample {identifier} must contain at least 600 CSI and ATI "
-                f"frames; found {csi_raw.shape[0]} CSI and {ati_raw.shape[0]} ATI"
+                f"Sample {identifier} must contain at least {end_frame} CSI and ATI "
+                f"frames for window {window_index}; found {csi_raw.shape[0]} CSI and {ati_raw.shape[0]} ATI"
             )
 
-        frames = csi_raw[:600].view(np.float32).reshape(
+        # Extraction de la tranche de 600 frames
+        frames = csi_raw[start_frame:end_frame].view(np.float32).reshape(
             600,
             1,
             3,
             1024,
             2,
         ).copy()
-        intervals = ati_raw[:600].copy()
+        intervals = ati_raw[start_frame:end_frame].copy()
+
         frames, intervals = self.cleaner(frames, intervals)
         frames_tensor = torch.from_numpy(frames)
         intervals_tensor = torch.from_numpy(intervals)
