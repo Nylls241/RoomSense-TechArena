@@ -1,144 +1,218 @@
+# train.py
+"""Room-grouped cross-validation and final training orchestration for semi-supervised RoomSense."""
 
-"""Train a RoomSense headcount classifier and return the trained model."""
-
-import csv
-import random
+import argparse
 from pathlib import Path
-
-import blosc2
+import sys
 import numpy as np
 import torch
 from torch import nn
 
-from models import ExampleModel
+try:
+    from .dataset import (
+        filter_rows_with_data,
+        read_sample_rows,
+        _make_loader,
+        class_distribution,
+    )
+    from .models import StatisticalMLP
+    from .splits import get_group_stratified_splits
+except ImportError:
+    from dataset import (
+        filter_rows_with_data,
+        read_sample_rows,
+        _make_loader,
+        class_distribution,
+    )
+    from models import StatisticalMLP
+    from splits import get_group_stratified_splits
 
-def load_sample(folder, identifier):
-    """Load CSI and ATI data for one sample."""
-    csi = blosc2.load_array(str(folder / f"CSI_{identifier}.b2"))
-    ati = blosc2.load_array(str(folder / f"ATI_{identifier}.b2"))
-    return csi, ati
 
-def prepare(csi, ati):
-    """Convert a sample into the model's input tensors."""
-    frames = csi[:600].view(np.float32).reshape(600, 1, 3, 1024, 2).copy()
-    intervals = ati[:600].copy()
-    intervals[-1] = 0
+def load_combined_metadata(data_dir: Path, include_pseudo: bool = True) -> list[dict[str, str]]:
+    """Lit les métadonnées étiquetées et fusionne optionnellement les pseudo-labels."""
+    data_dir = Path(data_dir)
+    rows = read_sample_rows(data_dir)
+    valid_rows, _ = filter_rows_with_data(data_dir, rows)
 
-    return torch.from_numpy(frames), torch.from_numpy(intervals)
+    pseudo_csv = data_dir.parent / "unlabeled" / "pseudo_samples.csv"
+    if include_pseudo and pseudo_csv.exists():
+        import csv
+        with pseudo_csv.open(newline="", encoding="utf-8") as file:
+            pseudo_rows = list(csv.DictReader(file))
+        
+        unlabeled_dir = data_dir.parent / "unlabeled"
+        valid_pseudo, _ = filter_rows_with_data(unlabeled_dir, pseudo_rows)
+        
+        for row in valid_pseudo:
+            row["data_dir_override"] = str(unlabeled_dir)
+            
+        print(f"[Semi-Supervisé] Concaténation de {len(valid_pseudo)} pseudo-échantillons depuis {pseudo_csv}", flush=True)
+        valid_rows.extend(valid_pseudo)
+    
+    return valid_rows
 
-def load_dataset(data_dir):
-    """Load sample metadata and keep samples with both data files."""
-    with (data_dir / "samples.csv").open(newline="") as file:
-        rows = list(csv.DictReader(file))
-
-    rows = [
-        row for row in rows
-        if (data_dir / f"CSI_{row['identifier']}.b2").exists()
-        and (data_dir / f"ATI_{row['identifier']}.b2").exists()
-    ]
-
-    if not rows:
-        raise FileNotFoundError(
-            f"No complete samples found in {data_dir}"
-        )
-
-    print(f"Loaded {len(rows)} samples.")
-    return rows
 
 @torch.no_grad()
-def evaluate(model, data_dir, rows):
-    """Evaluate accuracy and mean absolute error."""
+def evaluate(model: nn.Module, val_loader) -> tuple[float, float]:
+    """Calcule la précision exacte et le MAE sur le loader de validation."""
     model.eval()
     correct = 0
     total_error = 0
+    count = 0
 
-    for row in rows:
-        frames, intervals = prepare(
-            *load_sample(data_dir, row["identifier"])
-        )
+    for frames, intervals, targets in val_loader:
+        for index in range(frames.size(0)):
+            logits = model(frames[index], intervals[index])
+            prediction = int(logits.argmax().item())
+            target = int(targets[index].item())
+            correct += int(prediction == target)
+            total_error += abs(prediction - target)
+            count += 1
 
-        prediction = model(frames, intervals).argmax().item()
-        target = int(row["headcount"])
-
-        correct += int(prediction == target)
-        total_error += abs(prediction - target)
-
-    count = len(rows)
+    if count == 0:
+        raise ValueError("Le validation loader ne peut pas être vide")
     return correct / count, total_error / count
 
-def train_model(
-    data_dir,
-    epochs=1,
-    learning_rate=1e-2,
-    val_ratio=0.2,
-    seed=0,
-):
-    """Train the model and return it to the calling module."""
-    random.seed(seed)
-    torch.manual_seed(seed)
 
-    data_dir = Path(data_dir)
-    rows = load_dataset(data_dir)
-
-    # Split the samples into training and validation sets.
-    random.shuffle(rows)
-
-    if len(rows) > 1:
-        val_count = max(1, int(len(rows) * val_ratio))
-        val_rows = rows[:val_count]
-        train_rows = rows[val_count:]
-    else:
-        train_rows = rows
-        val_rows = []
-
-    if not train_rows:
-        raise ValueError("No training samples available.")
-
-    print(
-        f"Training samples: {len(train_rows)} | "
-        f"Validation samples: {len(val_rows)}"
-    )
-
-    model = ExampleModel()
+def _train_epochs(
+    model: nn.Module,
+    train_loader,
+    epochs: int,
+    learning_rate: float,
+    val_loader=None,
+) -> tuple[float, float] | None:
     criterion = nn.CrossEntropyLoss()
-    optimizer = torch.optim.Adam(
-        model.parameters(), lr=learning_rate
-    )
+    optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+    last_metrics = None
+    total_samples = len(train_loader.dataset)
+
+    print(f"  -> Démarrage de l'entraînement sur {total_samples} échantillons...", flush=True)
 
     for epoch in range(1, epochs + 1):
         model.train()
-        random.shuffle(train_rows)
         total_loss = 0.0
+        sample_count = 0
 
-        for row in train_rows:
-            frames, intervals = prepare(
-                *load_sample(data_dir, row["identifier"])
-            )
-            target = torch.tensor([int(row["headcount"])])
+        for frames, intervals, targets in train_loader:
+            for index in range(frames.size(0)):
+                optimizer.zero_grad()
+                logits = model(frames[index], intervals[index])
+                loss = criterion(
+                    logits.unsqueeze(0),
+                    targets[index].unsqueeze(0),
+                )
+                loss.backward()
+                optimizer.step()
+                total_loss += loss.item()
+                sample_count += 1
 
-            optimizer.zero_grad()
+                if sample_count % 100 == 0 or sample_count == total_samples:
+                    sys.stdout.write(
+                        f"\r  Époque {epoch:02d}/{epochs:02d} | Progression: {sample_count}/{total_samples} "
+                        f"({sample_count/total_samples*100:.1f}%) | Loss: {total_loss/sample_count:.4f}"
+                    )
+                    sys.stdout.flush()
 
-            logits = model(frames, intervals)
-            loss = criterion(logits.unsqueeze(0), target)
+        sys.stdout.write("\n")
+        sys.stdout.flush()
 
-            loss.backward()
-            optimizer.step()
+        if val_loader is not None:
+            accuracy, mae = evaluate(model, val_loader)
+            last_metrics = (accuracy, mae)
+            print(f"  --> Résultat Époque {epoch:02d}: Val Acc = {accuracy:.3f} | Val MAE = {mae:.3f}", flush=True)
 
-            total_loss += loss.item()
+    return last_metrics
 
-        message = (
-            f"Epoch {epoch}/{epochs} - "
-            f"loss: {total_loss / len(train_rows):.4f}"
-        )
 
-        if val_rows:
-            accuracy, mae = evaluate(model, data_dir, val_rows)
-            message += (
-                f" - validation accuracy: {accuracy:.3f}"
-                f" - validation MAE: {mae:.3f}"
-            )
+def run_cross_validation(
+    data_dir: str | Path,
+    n_splits: int = 3,
+    epochs: int = 20,
+    learning_rate: float = 1e-2,
+    seed: int = 0,
+) -> list[tuple[float, float]]:
+    data_dir = Path(data_dir)
+    rows = load_combined_metadata(data_dir, include_pseudo=True)
+    splits = get_group_stratified_splits(rows, n_splits=n_splits, seed=seed)
+    
+    fold_metrics = []
+    for fold_index in range(n_splits):
+        print(f"\n=================== Fold {fold_index + 1}/{n_splits} ===================", flush=True)
+        train_indices, val_indices = splits[fold_index]
+        train_rows = [rows[i] for i in train_indices]
+        val_rows = [rows[i] for i in val_indices]
 
-        print(message)
+        train_loader = _make_loader(data_dir, train_rows, batch_size=1, num_workers=0, transform=None, shuffle=True, seed=seed + fold_index)
+        val_loader = _make_loader(data_dir, val_rows, batch_size=1, num_workers=0, transform=None, shuffle=False, seed=seed)
 
-    print("Training complete. Returning the trained model.")
+        torch.manual_seed(seed + fold_index)
+        model = StatisticalMLP()
+        metrics = _train_epochs(model, train_loader, epochs, learning_rate, val_loader)
+        
+        if metrics is None:
+            raise RuntimeError("La validation croisée n'a pas retourné de métriques.")
+        fold_metrics.append(metrics)
+        print(f"Fold {fold_index + 1} Terminé -> Précision={metrics[0]:.3f}, MAE={metrics[1]:.3f}\n", flush=True)
+
+    accuracies = [acc for acc, _ in fold_metrics]
+    maes = [mae for _, mae in fold_metrics]
+    print(
+        "\n--- Résumé Validation Croisée --- "
+        f"Précision={np.mean(accuracies):.3f} +/- {np.std(accuracies):.3f} | "
+        f"MAE={np.mean(maes):.3f} +/- {np.std(maes):.3f}\n",
+        flush=True
+    )
+    return fold_metrics
+
+
+def train_model(
+    data_dir: str | Path,
+    epochs: int = 20,
+    learning_rate: float = 1e-2,
+    seed: int = 0,
+    n_splits: int = 3,
+) -> nn.Module:
+    data_dir = Path(data_dir)
+    
+    run_cross_validation(
+        data_dir,
+        n_splits=n_splits,
+        epochs=epochs,
+        learning_rate=learning_rate,
+        seed=seed,
+    )
+
+    print("\n--- Entraînement du modèle final sur toutes les données ---", flush=True)
+    all_rows = load_combined_metadata(data_dir, include_pseudo=True)
+    train_loader = _make_loader(data_dir, all_rows, batch_size=1, num_workers=0, transform=None, shuffle=True, seed=seed)
+    
+    torch.manual_seed(seed)
+    model = StatisticalMLP()
+    _train_epochs(model, train_loader, epochs, learning_rate)
+    print("\nEntraînement final terminé avec succès.", flush=True)
     return model
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Entraînement RoomSense Semi-Supervisé.")
+    parser.add_argument("data_dir", nargs="?", type=Path, default=Path("data/labeled"))
+    parser.add_argument("--output", type=Path, default=Path("model.pt"))
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--learning-rate", type=float, default=1e-2)
+    parser.add_argument("--n-splits", type=int, default=3)
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args()
+
+    model = train_model(
+        args.data_dir,
+        epochs=args.epochs,
+        learning_rate=args.learning_rate,
+        n_splits=args.n_splits,
+        seed=args.seed,
+    )
+    torch.save(model.state_dict(), args.output)
+    print(f"Poids du modèle sauvegardés dans {args.output}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

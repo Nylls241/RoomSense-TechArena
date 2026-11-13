@@ -5,7 +5,7 @@ Load a compressed RoomSense sample and export an untrained PyTorch model.
 
 Run from this folder with Python 3.14:
     python -m pip install -r requirements.txt
-    python example.py /path/to/data/labeled --output model.onnx
+    python example_docs.py /path/to/data/labeled --output model.onnx
 
 Replace ExampleModel with your own trained model when preparing a submission.
 """

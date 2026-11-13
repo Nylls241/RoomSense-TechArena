@@ -21,17 +21,3 @@ pip install -r requirements.txt
 python3 example.py /path/to/data/labeled --output OmniSence.onnx
 
 ```
-
-Repo Struc : 
-```text
-RoomSense-TechArena/
-├── .gitignore
-├── README.md
-├── requirements.txt
-├── src/
-│   ├── __init__.py
-│   ├── dataset.py
-│   └── models.py
-├── train.py
-└── export_onnx.py
-```
